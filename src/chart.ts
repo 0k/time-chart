@@ -2,13 +2,17 @@ import * as echarts from "echarts/core";
 import { LineChart } from "echarts/charts";
 import { GridComponent, TooltipComponent, LegendComponent, DataZoomInsideComponent as DataZoomComponent, MarkLineComponent, MarkAreaComponent } from "echarts/components";
 import { CanvasRenderer } from "echarts/renderers";
-import { GRID_BOTTOM, GRID_TOP, buildGuides, buildOption, legendWidth, normalizeState, validateSeries, validateWindow } from "./option.js";
+import { GRID_BOTTOM, GRID_LEFT, GRID_TOP, buildGuides, buildOption, gridRight, legendWidth, normalizeState, validateSeries, validateWindow } from "./option.js";
 import { groupColors } from "./colors.js";
 import { createLegend } from "./legend.js";
 import { onSchemeChange, palettes, prefersDark } from "./palette.js";
 import type { TimeChart, TimeChartOptions, TimeWindow } from "./types.js";
 
 echarts.use([LineChart, GridComponent, TooltipComponent, LegendComponent, DataZoomComponent, MarkLineComponent, MarkAreaComponent, CanvasRenderer]);
+
+const TOUCHES = ["touchstart", "touchmove", "touchend", "touchcancel"] as const;
+// Fingers closer than this (px) count as this far apart: no division by zero.
+const MIN_PINCH = 10;
 
 const patterns = new Map<string, HTMLCanvasElement>();
 function hatch(stroke: string): HTMLCanvasElement | undefined {
@@ -117,6 +121,40 @@ export function createTimeChart(el: HTMLElement, options: TimeChartOptions): Tim
     state.window = getWindow(); scheduleGuides(); scheduleWindowChange();
     if (group) relay(group, member, m => m.follow(state.window));
   }
+  // Two fingers.  ECharts turns every touch event into a fixed 10% zoom step,
+  // so the result depends on how many events a browser sends, and Firefox,
+  // which repeats each position once per finger, zooms in then out again.
+  // Here the window follows the fingers: the times they were put on stay under
+  // them.  ECharts sees none of it, until the last finger lifts.
+  let twoFingers = false;
+  type Fingers = { x: number; distance: number };
+  let pinch: Fingers & { window: TimeWindow; shown: Fingers } | undefined;
+  function fingers(e: TouchEvent) {
+    const a = e.touches[0], b = e.touches[1], box = el.getBoundingClientRect();
+    return { x: (a.clientX + b.clientX) / 2 - box.left, y: (a.clientY + b.clientY) / 2 - box.top, distance: Math.max(MIN_PINCH, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)) };
+  }
+  function onTouch(e: TouchEvent) {
+    if (e.touches.length > 1) twoFingers = true;
+    if (!twoFingers) return;
+    if (!e.touches.length) { twoFingers = false; pinch = undefined; return; }
+    e.stopPropagation();
+    if (e.touches.length < 2) { pinch = undefined; return; }
+    const now = fingers(e);
+    // A finger was added or lifted: go on from where the others are.
+    if (e.type !== "touchmove") pinch = e.cancelable && chart.containPixel({ gridIndex: 0 }, [now.x, now.y]) ? { ...now, window: getWindow(), shown: now } : undefined;
+    if (!pinch) return;
+    e.preventDefault();
+    // Drawing is the costly part: skip a repeated position.
+    if (now.x === pinch.shown.x && now.distance === pinch.shown.distance) return;
+    pinch.shown = now; pinchTo(pinch, now);
+  }
+  function pinchTo(from: Fingers & { window: TimeWindow }, to: Fingers) {
+    const width = chart.getWidth() - GRID_LEFT - gridRight(state), span = from.window.end - from.window.start;
+    const held = from.window.start + (from.x - GRID_LEFT) / width * span;
+    const next = Math.min(span * from.distance / to.distance, axis.end - axis.start);
+    const start = Math.min(Math.max(held - (to.x - GRID_LEFT) / width * next, axis.start), axis.end - next);
+    chart.dispatchAction({ type: "dataZoom", dataZoomIndex: 0, startValue: start, endValue: start + next });
+  }
   function onPointer(event: unknown) {
     if (!group || destroyed) return;
     const axes = (event as { axesInfo?: { axisDim: string; value: number }[] }).axesInfo;
@@ -178,6 +216,7 @@ export function createTimeChart(el: HTMLElement, options: TimeChartOptions): Tim
   }
   render();
   chart.on("datazoom", onZoom);
+  for (const type of TOUCHES) el.addEventListener(type, onTouch, { capture: true, passive: false });
   chart.on("updateaxispointer", onPointer);
   const unsubscribe = options.theme === undefined || options.theme === "auto" ? onSchemeChange(dark => { state.window = getWindow(); setPalette(dark); render(); }) : () => undefined;
   const clock = setInterval(refreshGuides, 60_000);
@@ -208,6 +247,7 @@ export function createTimeChart(el: HTMLElement, options: TimeChartOptions): Tim
       if (destroyed) return;
       destroyed = true; clearTimeout(guideTimer); clearTimeout(windowTimer); clearInterval(clock);
       unsubscribe(); observer?.disconnect(); if (!observer) window.removeEventListener("resize", resize);
+      for (const type of TOUCHES) el.removeEventListener(type, onTouch, { capture: true });
       chart.off("datazoom", onZoom); chart.off("updateaxispointer", onPointer); legend.destroy(); chart.dispose();
       if (group) {
         const members = links.get(group);

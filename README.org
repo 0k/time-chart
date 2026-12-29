@@ -5,7 +5,7 @@ Linked, zoomable time-series charts for the browser, built on
 
 - Day, month and year guides that fade in with zoom, weekends hatched,
   and a "now" line; all in local time, correct across DST changes.
-- Wheel zoom and drag pan on the time axis; charts sharing a ~link~ key
+- Wheel or pinch zoom and drag pan on the time axis; charts sharing a ~link~ key
   zoom together.
 - Stacked areas, min/max bands and gaps for missing values.
 - Light and dark themes, following the OS by default.
